@@ -16,7 +16,7 @@ jobs:
           gradle-version: 8.9
           cache-disabled: true
       - run: |
-          unzip -q AutoCekPLU.zip -d proj
+          unzip -q "AutoCekPLU (1).zip" -d proj
           cd proj
           gradle assembleDebug --no-daemon
       - uses: actions/upload-artifact@v4

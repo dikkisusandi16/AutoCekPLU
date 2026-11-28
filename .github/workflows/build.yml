@@ -17,6 +17,7 @@ jobs:
           cache-disabled: true
       - run: |
           unzip -q "AutoCekPLU (1).zip" -d proj
+          cp CekService.kt proj/app/src/main/java/com/diksus/cekplu/CekService.kt
           cd proj
           gradle assembleDebug --no-daemon
       - uses: actions/upload-artifact@v4

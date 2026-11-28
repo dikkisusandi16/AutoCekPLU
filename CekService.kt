@@ -47,6 +47,7 @@ class CekService : AccessibilityService() {
     private lateinit var tvQueue: TextView
     private val pending = java.util.concurrent.ConcurrentLinkedQueue<String>()
     private val lock = Any()
+    private var lp: WindowManager.LayoutParams? = null
     private var running = false
     private val cur = StringBuilder()
     private lateinit var btnHapus: Button
@@ -121,6 +122,36 @@ class CekService : AccessibilityService() {
         tvQueue.text = "Antrian: ${pending.size}"
     }
 
+    private fun setFocusable(on: Boolean) {
+        val p = lp ?: return
+        p.flags = if (on) WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+        else WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+        panel?.let { if (it.isAttachedToWindow) wm.updateViewLayout(it, p) }
+    }
+
+    private fun tempel() {
+        info("Membaca salinan...")
+        setFocusable(true)
+        ui.postDelayed({
+            var text = ""
+            try {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                val c = cm.primaryClip
+                if (c != null && c.itemCount > 0) text = c.getItemAt(0).coerceToText(this).toString()
+            } catch (e: Exception) {
+            }
+            setFocusable(false)
+            val list = text.split(Regex("[\\s,;]+"))
+                .map { it.filter { ch -> ch.isDigit() } }.filter { it.isNotEmpty() }.distinct()
+            if (list.isEmpty()) {
+                info("Salinan kosong / tidak terbaca. Tempel lewat aplikasi Auto Cek PLU.")
+            } else {
+                startBatch(list)
+                info("${list.size} PLU dari salinan masuk antrian.")
+            }
+        }, 300)
+    }
+
     private fun cekSekarang() {
         if (cur.isEmpty()) { info("Ketik PLU dulu."); return }
         val v = cur.toString()
@@ -181,6 +212,7 @@ class CekService : AccessibilityService() {
         }
 
         val c1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        c1.addView(btn("TEMPEL", 1f) { tempel() })
         c1.addView(btn("STOP", 1f) { stopFlag = true; info("Menghentikan...") })
         body.addView(c1)
 
@@ -208,7 +240,7 @@ class CekService : AccessibilityService() {
         val p = panel ?: return
         if (p.isAttachedToWindow) return
         val dm = resources.displayMetrics
-        val lp = WindowManager.LayoutParams(
+        val params = WindowManager.LayoutParams(
             dm.widthPixels - dp(16),
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
@@ -219,7 +251,8 @@ class CekService : AccessibilityService() {
             x = dp(8)
             y = (dm.heightPixels * 0.2).toInt()
         }
-        wm.addView(p, lp)
+        lp = params
+        wm.addView(p, params)
     }
 
     fun hidePanel() {

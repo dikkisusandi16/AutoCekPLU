@@ -97,6 +97,7 @@ class CekService : AccessibilityService() {
     private val rows = ArrayList<Row>()
 
     @Volatile private var running = false
+    @Volatile private var scanning = false
     @Volatile private var stopFlag = false
     @Volatile private var gen = 0
     @Volatile private var batchTotal = 0
@@ -414,6 +415,10 @@ class CekService : AccessibilityService() {
         a1.addView(lux("■ STOP", 1f, Sty.DANGER, 12f, 42) { stopSekarang() })
         body.addView(a1)
 
+        val a3 = hrow()
+        a3.addView(lux("⇣ SALIN PLU RAK  (scroll otomatis)", 1f, Sty.OUTLINE, 12f, 40) { salinPluRak() })
+        body.addView(a3)
+
         // rekap
         tvRekap = TextView(this).apply {
             textSize = 12f
@@ -626,9 +631,9 @@ class CekService : AccessibilityService() {
     }
 
     private fun stopSekarang() {
-        if (!running) { info("Tidak ada proses yang berjalan."); return }
+        if (!running && !scanning) { info("Tidak ada proses yang berjalan."); return }
         stopFlag = true
-        info("⏸ Menjeda setelah item ini selesai...")
+        info("⏸ Menghentikan setelah langkah ini selesai...")
     }
 
     private fun cekSekarang() {
@@ -650,6 +655,7 @@ class CekService : AccessibilityService() {
     }
 
     private fun enqueue(list: List<String>, resume: Boolean) {
+        if (scanning) { info("Sedang menyalin PLU rak. Tunggu selesai dulu."); return }
         var added = 0
         var skipDone = 0
         var skipQueue = 0
@@ -698,6 +704,117 @@ class CekService : AccessibilityService() {
         if (start) Thread { worker() }.apply { isDaemon = true }.start()
         updInput()
         updProgress()
+    }
+
+    // ---------- salin PLU satu rak (scroll otomatis) ----------
+    private val pluRegex = Regex("\\d{4,9}")
+
+    private fun salinPluRak() {
+        if (running) { info("Cek PLU sedang jalan. Tekan STOP dulu."); return }
+        if (scanning) { info("Penyalinan rak sedang berjalan."); return }
+        if (targetRoot() == null) { info("Buka halaman PER-RAK dulu."); return }
+        scanning = true
+        stopFlag = false
+        info("⇣ Mulai membaca rak...")
+        Thread { scanRak() }.apply { isDaemon = true }.start()
+    }
+
+    private fun scrollNode(ns: List<AccessibilityNodeInfo>): AccessibilityNodeInfo? {
+        var best: AccessibilityNodeInfo? = null
+        var area = 0L
+        for (n in ns) {
+            if (!n.isScrollable) continue
+            val r = Rect(); n.getBoundsInScreen(r)
+            val a = r.width().toLong() * r.height()
+            if (a > area) { area = a; best = n }
+        }
+        return best
+    }
+
+    private fun swipeUp(n: AccessibilityNodeInfo?): Boolean {
+        val r = Rect()
+        if (n != null) n.getBoundsInScreen(r)
+        else r.set(0, 0, resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels)
+        val x = r.exactCenterX()
+        val path = Path().apply {
+            moveTo(x, r.top + r.height() * 0.8f)
+            lineTo(x, r.top + r.height() * 0.2f)
+        }
+        val g = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, 350)).build()
+        return dispatchGesture(g, null, null)
+    }
+
+    private fun scanRak() {
+        val found = LinkedHashSet<String>()
+        var msg = ""
+        try {
+            // 1) naik ke paling atas dulu supaya semua PLU rak ikut
+            var guard = 0
+            while (!stopFlag && guard < 80) {
+                val sc = scrollNode(fresh()) ?: break
+                if (!sc.performAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)) break
+                Thread.sleep(250)
+                guard++
+            }
+
+            // 2) baca kolom PLU, scroll ke bawah sampai habis
+            var colX = -1
+            var headBottom = 0
+            var idle = 0
+            var pages = 0
+            while (!stopFlag && pages < 500) {
+                val ns = fresh()
+                val hdr = ns.firstOrNull { txt(it).equals("PLU", true) && !it.isEditable }
+                if (hdr != null) {
+                    val hr = Rect(); hdr.getBoundsInScreen(hr)
+                    colX = hr.centerX(); headBottom = hr.bottom
+                }
+                val before = found.size
+                for (n in ns) {
+                    val t = txt(n) ?: continue
+                    if (!pluRegex.matches(t)) continue
+                    if (!n.isVisibleToUser) continue
+                    val r = Rect(); n.getBoundsInScreen(r)
+                    val byId = n.viewIdResourceName?.endsWith("plu", true) == true
+                    val byPos = colX >= 0 && r.top >= headBottom &&
+                        kotlin.math.abs(r.centerX() - colX) <= dp(26)
+                    if (byId || byPos) found.add(t)
+                }
+                info("⇣ Membaca rak...  ${found.size} PLU")
+                if (pages == 0 && found.isEmpty()) {
+                    msg = "Kolom PLU tidak terbaca. Pastikan halaman PER-RAK terbuka & daftar tampil. " +
+                        "Tahan tombol — untuk diagnostik."
+                    break
+                }
+                if (found.size == before) idle++ else idle = 0
+                if (idle >= 3) break
+
+                val sc = scrollNode(ns)
+                val moved = if (sc != null) sc.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+                else swipeUp(null)
+                pages++
+                if (!moved) break          // sudah mentok di bawah
+                Thread.sleep(700)
+            }
+        } catch (e: Closed) {
+            msg = "Aplikasi tertutup di tengah jalan."
+        } catch (e: Throwable) {
+            msg = "Terhenti (${e.message ?: "error"})."
+        } finally {
+            scanning = false
+        }
+        val n = found.size
+        if (n > 0) {
+            try { clip(found.joinToString("\n")) } catch (e: Exception) { }
+        }
+        val m = when {
+            n > 0 && stopFlag -> "⏸ Dihentikan. $n PLU tersalin."
+            n > 0 -> "✓ $n PLU rak tersalin. Buka Cek Produk lalu tekan ▶ LANJUT."
+            else -> msg.ifEmpty { "Tidak ada PLU terbaca." }
+        }
+        ui.post { tvInfo.text = m }
+        toast(m)
     }
 
     // ---------- pekerja ----------

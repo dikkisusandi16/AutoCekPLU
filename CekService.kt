@@ -9,51 +9,101 @@ import android.graphics.Color
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.text.style.RelativeSizeSpan
+import android.text.style.StyleSpan
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.Button
-import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 
 class CekService : AccessibilityService() {
 
     companion object {
         var instance: CekService? = null
         const val PKG = "com.alfastore.ckexpired.v2"
+        const val NOT_FOUND = "TIDAK DITEMUKAN / TIDAK TERBACA"
     }
 
-    data class Row(val plu: String, val barcode: String, val nama: String, val oh: String)
+    data class Row(
+        val plu: String,
+        val barcode: String,
+        val nama: String,
+        val oh: String,
+        val key: String = ""
+    ) {
+        val failed: Boolean get() = nama == NOT_FOUND
+        val id: String get() = if (key.isNotEmpty()) key else plu
+    }
+
     class Fatal(msg: String) : Exception(msg)
+    class Closed : Exception("Aplikasi Cek Produk tidak terbuka.")
+
+    private enum class Sty { GOLD, DARK, OUTLINE, DANGER }
+
+    // ---------- warna VVIP ----------
+    private val cGold = Color.parseColor("#D4AF37")
+    private val cGoldLt = Color.parseColor("#F5D77A")
+    private val cGoldDk = Color.parseColor("#8A6A12")
+    private val cBg0 = Color.parseColor("#0F0F15")
+    private val cBg1 = Color.parseColor("#07070B")
+    private val cCard = Color.parseColor("#13131B")
+    private val cLine = Color.parseColor("#2C2C3A")
+    private val cText = Color.parseColor("#F2EFE6")
+    private val cMuted = Color.parseColor("#8E8A7E")
+    private val cGreen = Color.parseColor("#3DDC97")
+    private val cRed = Color.parseColor("#FF6B61")
+
+    private val MP = LinearLayout.LayoutParams.MATCH_PARENT
+    private val WC = LinearLayout.LayoutParams.WRAP_CONTENT
 
     private val ui = Handler(Looper.getMainLooper())
     private lateinit var wm: WindowManager
     private var panel: LinearLayout? = null
+    private var lp: WindowManager.LayoutParams? = null
     private lateinit var tvInfo: TextView
     private lateinit var tvRekap: TextView
+    private lateinit var svRekap: ScrollView
     private lateinit var body: LinearLayout
-    private lateinit var cbLov: CheckBox
     private lateinit var tvCur: TextView
     private lateinit var tvQueue: TextView
-    private val pending = java.util.concurrent.ConcurrentLinkedQueue<String>()
-    private val lock = Any()
-    private var lp: WindowManager.LayoutParams? = null
-    private var running = false
-    private val cur = StringBuilder()
     private lateinit var btnHapus: Button
+    private lateinit var btnMin: Button
+    private lateinit var pbFill: View
+    private lateinit var pbRest: View
+
+    private val pending = java.util.concurrent.ConcurrentLinkedQueue<String>()
+    private val finished = HashSet<String>()      // PLU/barcode yang sudah sukses (dijaga lock)
+    private val lock = Any()
+    private val cur = StringBuilder()
     private val rows = ArrayList<Row>()
+
+    @Volatile private var running = false
     @Volatile private var stopFlag = false
+    @Volatile private var gen = 0
+    @Volatile private var batchTotal = 0
+    @Volatile private var batchDone = 0
     private var hapusArmed = false
+    private var dragDX = 0f
+    private var dragDY = 0f
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
@@ -64,6 +114,7 @@ class CekService : AccessibilityService() {
         load()
         buildPanel()
         showPanel()
+        if (pending.isNotEmpty()) info("Ada sisa ${pending.size} PLU. Tekan ▶ LANJUT untuk meneruskan.")
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
@@ -71,42 +122,133 @@ class CekService : AccessibilityService() {
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
         stopFlag = true
+        savePending()
         hidePanel()
         instance = null
         return super.onUnbind(intent)
     }
 
-    // ---------- penyimpanan rekap ----------
+    // ---------- util angka ----------
+    private fun digits(s: String) = s.filter { it in '0'..'9' }
+    private fun norm(s: String): String = digits(s).trimStart('0').ifEmpty { "0" }
+    private fun clean(s: String?) = (s ?: "").replace(Regex("[\\t\\r\\n]+"), " ").trim()
+
+    // pisah berdasarkan spasi ke samping, enter ke bawah, tab, koma, titik koma, dll
+    private val sep = Regex("[\\s\\u00A0\\u2007\\u202F\\u200B\\uFEFF\\u2028\\u2029,;|]+")
+
+    private fun parsePlu(text: String): List<String> {
+        val out = LinkedHashSet<String>()
+        for (tok in text.split(sep)) {
+            val d = digits(tok.replace(Regex("\\.0+$"), ""))
+            if (d.isNotEmpty()) out.add(d)
+        }
+        return out.toList()
+    }
+
+    // ---------- penyimpanan ----------
+    private fun markDone(vararg v: String) {
+        for (x in v) {
+            val d = digits(x)
+            if (d.isNotEmpty()) finished.add(norm(d))
+        }
+    }
+
     private fun load() {
         rows.clear()
-        val s = getSharedPreferences("rekap", Context.MODE_PRIVATE).getString("data2", "") ?: ""
-        for (line in s.split("\n")) {
+        val sp = getSharedPreferences("rekap", Context.MODE_PRIVATE)
+        for (line in (sp.getString("data2", "") ?: "").split("\n")) {
             val p = line.split("\t")
-            if (p.size == 4) rows.add(Row(p[0], p[1], p[2], p[3]))
+            if (p.size >= 4) rows.add(Row(p[0], p[1], p[2], p[3], if (p.size >= 5) p[4] else ""))
+        }
+        synchronized(lock) {
+            finished.clear()
+            for (r in rows) if (!r.failed) markDone(r.key, r.plu, r.barcode)
+            pending.clear()
+            for (s in (sp.getString("queue", "") ?: "").split("\n")) {
+                val d = digits(s)
+                if (d.isNotEmpty() && !finished.contains(norm(d))) pending.add(d)
+            }
         }
     }
 
     private fun save() {
-        val s = rows.joinToString("\n") { it.plu + "\t" + it.barcode + "\t" + it.nama + "\t" + it.oh }
+        val s = rows.joinToString("\n") {
+            it.plu + "\t" + it.barcode + "\t" + it.nama + "\t" + it.oh + "\t" + it.key
+        }
         getSharedPreferences("rekap", Context.MODE_PRIVATE).edit().putString("data2", s).apply()
     }
 
-    // ---------- panel melayang ----------
-    private fun btn(label: String, weight: Float, onClick: () -> Unit): Button {
+    private fun savePending() {
+        val s = pending.joinToString("\n")
+        getSharedPreferences("rekap", Context.MODE_PRIVATE).edit().putString("queue", s).apply()
+    }
+
+    // ---------- gaya tombol & kartu ----------
+    private fun grad(c1: Int, c2: Int, c3: Int, r: Int): GradientDrawable =
+        GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, intArrayOf(c1, c2, c3)).apply {
+            cornerRadius = dp(r).toFloat()
+        }
+
+    private fun flat(fill: Int, stroke: Int, r: Int): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(fill)
+            cornerRadius = dp(r).toFloat()
+            setStroke(dp(1), stroke)
+        }
+
+    private fun lux(
+        label: String, weight: Float, sty: Sty, sp: Float = 12f, h: Int = 38,
+        onClick: () -> Unit
+    ): Button {
+        val r = 10
+        val (n, p, tc) = when (sty) {
+            Sty.GOLD -> Triple<Drawable, Drawable, Int>(
+                grad(cGoldLt, cGold, cGoldDk, r), grad(cGold, cGoldDk, cGoldDk, r), Color.parseColor("#1A1405")
+            )
+            Sty.DARK -> Triple<Drawable, Drawable, Int>(
+                flat(Color.parseColor("#1C1C26"), cLine, r), flat(Color.parseColor("#2B2B3A"), cGold, r), cText
+            )
+            Sty.OUTLINE -> Triple<Drawable, Drawable, Int>(
+                flat(Color.parseColor("#14120A"), cGold, r), flat(Color.parseColor("#2A2410"), cGoldLt, r), cGoldLt
+            )
+            Sty.DANGER -> Triple<Drawable, Drawable, Int>(
+                flat(Color.parseColor("#1A0E10"), Color.parseColor("#B8433B"), r),
+                flat(Color.parseColor("#34171A"), cRed, r), cRed
+            )
+        }
         return Button(this).apply {
             text = label
-            textSize = 12f
+            textSize = sp
             isAllCaps = false
+            setTextColor(tc)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            gravity = Gravity.CENTER
             minHeight = 0
-            minimumHeight = dp(36)
-            setPadding(dp(6), 0, dp(6), 0)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, weight)
+            minimumHeight = dp(h)
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(dp(4), 0, dp(4), 0)
+            stateListAnimator = null
+            background = StateListDrawable().apply {
+                addState(intArrayOf(android.R.attr.state_pressed), p)
+                addState(intArrayOf(), n)
+            }
+            layoutParams = LinearLayout.LayoutParams(0, WC, weight).apply {
+                setMargins(dp(3), dp(3), dp(3), dp(3))
+            }
             setOnClickListener { onClick() }
         }
     }
 
+    private fun hrow() = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+
     private fun keyBtn(t: String): Button {
-        return btn(t, 1f) {
+        val sty = when (t) {
+            "CEK" -> Sty.GOLD
+            "C", "⌫" -> Sty.DANGER
+            else -> Sty.DARK
+        }
+        return lux(t, 1f, sty, 17f, 40) {
             when (t) {
                 "⌫" -> if (cur.isNotEmpty()) cur.deleteCharAt(cur.length - 1)
                 "CEK" -> cekSekarang()
@@ -114,142 +256,205 @@ class CekService : AccessibilityService() {
                 else -> cur.append(t)
             }
             updInput()
-        }.apply { textSize = 16f; minimumHeight = dp(40) }
+        }
     }
 
-    private fun updInput() {
-        tvCur.text = if (cur.isEmpty()) "Ketik PLU / barcode..." else cur.toString()
-        tvQueue.text = "Antrian: ${pending.size}"
-    }
-
-    private fun setFocusable(on: Boolean) {
-        val p = lp ?: return
-        p.flags = if (on) WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
-        else WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
-        panel?.let { if (it.isAttachedToWindow) wm.updateViewLayout(it, p) }
-    }
-
-    private fun tempel() {
-        info("Membaca salinan...")
-        setFocusable(true)
-        ui.postDelayed({
-            var text = ""
-            try {
-                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                val c = cm.primaryClip
-                if (c != null && c.itemCount > 0) text = c.getItemAt(0).coerceToText(this).toString()
-            } catch (e: Exception) {
-            }
-            setFocusable(false)
-            val list = text.split(Regex("[\\s,;]+"))
-                .map { it.filter { ch -> ch.isDigit() } }.filter { it.isNotEmpty() }.distinct()
-            if (list.isEmpty()) {
-                info("Salinan kosong / tidak terbaca. Tempel lewat aplikasi Auto Cek PLU.")
-            } else {
-                startBatch(list)
-                info("${list.size} PLU dari salinan masuk antrian.")
-            }
-        }, 300)
-    }
-
-    private fun cekSekarang() {
-        if (cur.isEmpty()) { info("Ketik PLU dulu."); return }
-        val v = cur.toString()
-        cur.setLength(0)
-        startBatch(listOf(v))
-        updInput()
-    }
-
+    // ---------- tampilan ----------
     private fun buildPanel() {
+        val outer = LinearLayout(this).apply {
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR, intArrayOf(cGoldLt, cGoldDk, cGold, cGoldDk)
+            ).apply { cornerRadius = dp(20).toFloat() }
+        }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(8), dp(6), dp(8), dp(8))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#F5FFFFFF"))
-                cornerRadius = dp(12).toFloat()
-                setStroke(dp(2), Color.parseColor("#9B0000"))
+            setPadding(dp(10), dp(8), dp(10), dp(10))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(cBg0, cBg1)
+            ).apply { cornerRadius = dp(18).toFloat() }
+        }
+        outer.addView(root, LinearLayout.LayoutParams(MP, WC))
+
+        // header (bisa digeser)
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val titleBox = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, WC, 1f)
+        }
+        titleBox.addView(TextView(this).apply {
+            text = "♛"
+            setTextColor(cGoldLt)
+            textSize = 24f
+            setPadding(dp(2), 0, dp(10), 0)
+        })
+        val tcol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        tcol.addView(TextView(this).apply {
+            text = "AUTO CEK PLU"
+            setTextColor(cGoldLt)
+            textSize = 15f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            letterSpacing = 0.12f
+        })
+        tcol.addView(TextView(this).apply {
+            text = "VVIP EDITION  •  ANTI DUPLIKAT"
+            setTextColor(cMuted)
+            textSize = 8.5f
+            letterSpacing = 0.16f
+        })
+        titleBox.addView(tcol)
+        titleBox.setOnTouchListener { _, e ->
+            val p = lp
+            if (p == null) false else {
+                val dm = resources.displayMetrics
+                when (e.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        dragDX = p.x - e.rawX
+                        dragDY = p.y - e.rawY
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        p.x = (e.rawX + dragDX).toInt().coerceIn(dp(80) - p.width, dm.widthPixels - dp(80))
+                        p.y = (e.rawY + dragDY).toInt().coerceIn(0, dm.heightPixels - dp(80))
+                        panel?.let { if (it.isAttachedToWindow) wm.updateViewLayout(it, p) }
+                    }
+                }
+                true
             }
         }
-        val header = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        header.addView(TextView(this).apply {
-            text = "Auto Cek PLU"
-            setTextColor(Color.parseColor("#9B0000"))
-            textSize = 15f
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        header.addView(btn("–", 0f) {
-            body.visibility = if (body.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-        }.apply { layoutParams = LinearLayout.LayoutParams(dp(48), LinearLayout.LayoutParams.WRAP_CONTENT) })
+        header.addView(titleBox)
+
+        btnMin = lux("—", 0f, Sty.OUTLINE, 14f, 32) {
+            val open = body.visibility == View.VISIBLE
+            body.visibility = if (open) View.GONE else View.VISIBLE
+            btnMin.text = if (open) "+" else "—"
+        }
+        btnMin.layoutParams = LinearLayout.LayoutParams(dp(42), WC)
+        btnMin.setOnLongClickListener { dump(); true }   // diagnostik tersembunyi: tahan tombol ini
+        header.addView(btnMin)
         root.addView(header)
+
+        root.addView(View(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                intArrayOf(Color.parseColor("#00D4AF37"), cGold, Color.parseColor("#00D4AF37"))
+            )
+            layoutParams = LinearLayout.LayoutParams(MP, dp(1)).apply { setMargins(0, dp(6), 0, dp(6)) }
+        })
 
         body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
-        tvInfo = TextView(this).apply { text = "Siap. Ketik PLU lalu tekan CEK, langsung jalan. Boleh ketik PLU lagi saat berjalan."; textSize = 12f; setTextColor(Color.DKGRAY) }
-        body.addView(tvInfo)
+        // status + progress
+        tvInfo = TextView(this).apply {
+            text = "Siap. Tempel daftar PLU lalu tekan ▶ LANJUT."
+            textSize = 12f
+            minLines = 2
+            setTextColor(Color.parseColor("#D9D3C0"))
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            background = flat(cCard, cLine, 10)
+        }
+        body.addView(tvInfo, LinearLayout.LayoutParams(MP, WC))
 
-        val inRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val track = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = flat(Color.parseColor("#22222D"), Color.parseColor("#22222D"), 3)
+            layoutParams = LinearLayout.LayoutParams(MP, dp(4)).apply { setMargins(dp(2), dp(7), dp(2), dp(5)) }
+        }
+        pbFill = View(this).apply {
+            background = grad(cGoldLt, cGold, cGoldDk, 3)
+            layoutParams = LinearLayout.LayoutParams(0, MP, 0f)
+        }
+        pbRest = View(this).apply { layoutParams = LinearLayout.LayoutParams(0, MP, 1f) }
+        track.addView(pbFill)
+        track.addView(pbRest)
+        body.addView(track)
+
+        // input
+        val inRow = hrow().apply { gravity = Gravity.CENTER_VERTICAL }
         tvCur = TextView(this).apply {
-            textSize = 18f
-            setTextColor(Color.BLACK)
-            setPadding(dp(6), dp(6), dp(6), dp(6))
-            background = GradientDrawable().apply {
-                setColor(Color.WHITE)
-                cornerRadius = dp(6).toFloat()
-                setStroke(dp(1), Color.GRAY)
-            }
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            typeface = Typeface.MONOSPACE
+            letterSpacing = 0.06f
+            gravity = Gravity.CENTER_VERTICAL
+            minHeight = dp(44)
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+            background = flat(Color.parseColor("#0A0A10"), cGold, 10)
+            layoutParams = LinearLayout.LayoutParams(0, WC, 1f).apply { setMargins(dp(3), dp(3), dp(3), dp(3)) }
         }
         inRow.addView(tvCur)
-        inRow.addView(keyBtn("⌫").apply { layoutParams = LinearLayout.LayoutParams(dp(56), LinearLayout.LayoutParams.WRAP_CONTENT) })
+        inRow.addView(keyBtn("⌫").apply {
+            layoutParams = LinearLayout.LayoutParams(dp(56), WC).apply { setMargins(dp(3), dp(3), dp(3), dp(3)) }
+        })
         body.addView(inRow)
-        tvQueue = TextView(this).apply { textSize = 12f; setTextColor(Color.parseColor("#9B0000")) }
+
+        tvQueue = TextView(this).apply {
+            textSize = 10.5f
+            letterSpacing = 0.08f
+            setTextColor(Color.parseColor("#B9A45A"))
+            setPadding(dp(4), dp(2), dp(4), dp(4))
+        }
         body.addView(tvQueue)
 
-        for (labels in listOf(listOf("1", "2", "3"), listOf("4", "5", "6"), listOf("7", "8", "9"), listOf("C", "0", "CEK"))) {
-            val kr = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        // keypad
+        for (labels in listOf(
+            listOf("1", "2", "3"), listOf("4", "5", "6"),
+            listOf("7", "8", "9"), listOf("C", "0", "CEK")
+        )) {
+            val kr = hrow()
             for (t in labels) kr.addView(keyBtn(t))
             body.addView(kr)
         }
 
-        val c1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        c1.addView(btn("TEMPEL", 1f) { tempel() })
-        c1.addView(btn("STOP", 1f) { stopFlag = true; info("Menghentikan...") })
-        body.addView(c1)
+        // aksi utama
+        val a1 = hrow()
+        a1.addView(lux("▶ LANJUT", 1.3f, Sty.GOLD, 12.5f, 42) { masukkan(true) })
+        a1.addView(lux("TEMPEL", 1f, Sty.OUTLINE, 12f, 42) { masukkan(false) })
+        a1.addView(lux("■ STOP", 1f, Sty.DANGER, 12f, 42) { stopSekarang() })
+        body.addView(a1)
 
-        tvRekap = TextView(this).apply { textSize = 12f; setTextColor(Color.BLACK) }
-        val sv = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(90))
+        // rekap
+        tvRekap = TextView(this).apply {
+            textSize = 12f
+            setTextColor(cText)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+        }
+        svRekap = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(MP, dp(112)).apply { setMargins(dp(3), dp(5), dp(3), dp(3)) }
+            background = flat(Color.parseColor("#0B0B11"), cLine, 12)
             addView(tvRekap)
         }
-        body.addView(sv)
+        body.addView(svRekap)
 
-        val c2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        c2.addView(btn("SALIN", 1f) { salin() })
-        btnHapus = btn("HAPUS", 1f) { hapus() }
-        c2.addView(btnHapus)
-        c2.addView(btn("DUMP", 1f) { dump() })
-        body.addView(c2)
+        val a2 = hrow()
+        a2.addView(lux("SALIN", 1f, Sty.DARK, 12f, 40) { salin() })
+        btnHapus = lux("HAPUS", 1f, Sty.DANGER, 12f, 40) { hapus() }
+        a2.addView(btnHapus)
+        body.addView(a2)
 
         root.addView(body)
-        panel = root
+        panel = outer
         refresh()
         updInput()
+        updProgress()
     }
 
     fun showPanel() {
         val p = panel ?: return
         if (p.isAttachedToWindow) return
         val dm = resources.displayMetrics
+        val w = minOf(dm.widthPixels - dp(16), dp(420))
         val params = WindowManager.LayoutParams(
-            dm.widthPixels - dp(16),
+            w,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = dp(8)
-            y = (dm.heightPixels * 0.2).toInt()
+            x = (dm.widthPixels - w) / 2
+            y = dp(32)
         }
         lp = params
         wm.addView(p, params)
@@ -260,18 +465,79 @@ class CekService : AccessibilityService() {
         if (p.isAttachedToWindow) wm.removeView(p)
     }
 
+    private fun setFocusable(on: Boolean) {
+        val p = lp ?: return
+        p.flags = if (on) WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+        else WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+        panel?.let { if (it.isAttachedToWindow) wm.updateViewLayout(it, p) }
+    }
+
     private fun info(s: String) { ui.post { tvInfo.text = s } }
+    private fun toast(s: String) { ui.post { Toast.makeText(this, s, Toast.LENGTH_SHORT).show() } }
+
+    private fun updInput() {
+        if (cur.isEmpty()) {
+            tvCur.text = "Ketik PLU / barcode"
+            tvCur.setTextColor(cMuted)
+            tvCur.textSize = 14f
+        } else {
+            tvCur.text = cur.toString()
+            tvCur.setTextColor(cGoldLt)
+            tvCur.textSize = 22f
+        }
+        val t = batchTotal
+        val d = minOf(batchDone, t)
+        tvQueue.text = "ANTRIAN ${pending.size}   •   BATCH $d/$t   •   REKAP ${rows.size}"
+    }
+
+    private fun updProgress() {
+        val t = batchTotal
+        val d = minOf(batchDone, t)
+        (pbFill.layoutParams as LinearLayout.LayoutParams).weight = d.toFloat()
+        (pbRest.layoutParams as LinearLayout.LayoutParams).weight = if (t <= 0) 1f else (t - d).toFloat()
+        pbFill.requestLayout()
+        pbRest.requestLayout()
+    }
+
+    private fun SpannableStringBuilder.put(t: String, color: Int, bold: Boolean = false, rel: Float = 1f) {
+        val s = length
+        append(t)
+        setSpan(ForegroundColorSpan(color), s, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        if (bold) setSpan(StyleSpan(Typeface.BOLD), s, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        if (rel != 1f) setSpan(RelativeSizeSpan(rel), s, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+    }
 
     private fun refresh() {
-        val sb = StringBuilder()
-        sb.append("Total: ").append(rows.size).append("\n")
+        val ok = rows.count { !it.failed }
+        val bad = rows.size - ok
+        val sb = SpannableStringBuilder()
+        sb.put("REKAP   ", cGold, true, 0.9f)
+        sb.put("✓ $ok", cGreen, true, 0.9f)
+        if (bad > 0) sb.put("    ✕ $bad", cRed, true, 0.9f)
+        sb.append("\n")
+        if (rows.isEmpty()) {
+            sb.put("Belum ada data. Salin daftar PLU, lalu tekan ▶ LANJUT.", cMuted, false, 0.9f)
+        }
+        val shown = minOf(rows.size, 120)
         var i = rows.size
-        for (r in rows.reversed()) {
-            sb.append(i).append(". ").append(r.plu).append(" | ").append(r.barcode).append(" | ")
-                .append(r.nama).append(" | OH ").append(r.oh).append("\n")
+        for (r in rows.asReversed().take(shown)) {
+            sb.put("$i   ", cMuted, false, 0.85f)
+            if (r.failed) {
+                sb.put(r.plu, cRed, true)
+                sb.put("   tidak ditemukan\n", cMuted, false, 0.9f)
+            } else {
+                sb.put(r.plu, cGoldLt, true)
+                sb.put("    OH ", cMuted, false, 0.9f)
+                val ohv = r.oh.trim().toDoubleOrNull()
+                sb.put(r.oh, if (ohv != null && ohv <= 0.0) cRed else cGreen, true, 0.95f)
+                sb.put("\n      " + r.nama, cText, false, 0.92f)
+                sb.put("  ·  " + r.barcode + "\n", cMuted, false, 0.82f)
+            }
             i--
         }
-        tvRekap.text = sb.toString()
+        if (rows.size > shown) sb.put("… ${rows.size - shown} lainnya (tetap ikut tersalin)\n", cMuted, false, 0.85f)
+        tvRekap.text = sb
+        svRekap.post { svRekap.scrollTo(0, 0) }
     }
 
     private fun clip(text: String) {
@@ -282,7 +548,7 @@ class CekService : AccessibilityService() {
     private fun salin() {
         if (rows.isEmpty()) { info("Rekap masih kosong."); return }
         clip(rows.joinToString("\n") { it.plu + " | " + it.barcode + " | " + it.nama + " | " + it.oh })
-        info("Tersalin ${rows.size} baris.")
+        info("✓ Tersalin ${rows.size} baris.")
     }
 
     private fun hapus() {
@@ -293,92 +559,259 @@ class CekService : AccessibilityService() {
         } else {
             hapusArmed = false
             btnHapus.text = "HAPUS"
-            rows.clear(); save(); refresh(); info("Rekap dihapus.")
+            gen++
+            stopFlag = true
+            synchronized(lock) {
+                pending.clear()
+                finished.clear()
+                batchTotal = 0
+                batchDone = 0
+            }
+            rows.clear()
+            save(); savePending(); refresh(); updInput(); updProgress()
+            info("Rekap & antrian dihapus.")
         }
     }
 
     private fun dump() {
-        if (targetRoot() == null) { info("Buka aplikasi Cek Produk dulu."); return }
+        val ns = try { fresh() } catch (e: Exception) { info("Buka aplikasi Cek Produk dulu."); return }
         val sb = StringBuilder()
-        for (n in fresh()) {
+        for (n in ns) {
             val r = Rect(); n.getBoundsInScreen(r)
             sb.append(n.className).append(" | t=").append(n.text).append(" | d=").append(n.contentDescription)
                 .append(" | id=").append(n.viewIdResourceName).append(" | click=").append(n.isClickable)
                 .append(" | edit=").append(n.isEditable).append(" | ").append(r.toShortString()).append("\n")
         }
         clip(sb.toString())
-        info("Dump tersalin. Tempel & kirim ke Claude.")
+        info("Diagnostik tersalin ke clipboard.")
     }
 
-    // ---------- proses batch ----------
+    // ---------- tempel / lanjut / stop ----------
+    private fun bacaSalinan(onText: (String) -> Unit) {
+        setFocusable(true)
+        var attempt = 0
+        fun tryRead() {
+            var text = ""
+            try {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                val c = cm.primaryClip
+                if (c != null) {
+                    val sb = StringBuilder()
+                    for (i in 0 until c.itemCount) sb.append(c.getItemAt(i).coerceToText(this)).append('\n')
+                    text = sb.toString()
+                }
+            } catch (e: Exception) {
+            }
+            attempt++
+            if (text.isBlank() && attempt < 3) {
+                ui.postDelayed({ tryRead() }, 350)
+            } else {
+                setFocusable(false)
+                onText(text)
+            }
+        }
+        ui.postDelayed({ tryRead() }, 300)
+    }
+
+    private fun masukkan(resume: Boolean) {
+        info("Membaca salinan...")
+        bacaSalinan { text ->
+            val list = parsePlu(text)
+            if (list.isEmpty() && pending.isEmpty()) {
+                info("Salinan kosong / tidak terbaca. Salin daftar PLU dulu, lalu tekan lagi.")
+            } else {
+                enqueue(list, resume)
+            }
+        }
+    }
+
+    private fun stopSekarang() {
+        if (!running) { info("Tidak ada proses yang berjalan."); return }
+        stopFlag = true
+        info("⏸ Menjeda setelah item ini selesai...")
+    }
+
+    private fun cekSekarang() {
+        if (cur.isEmpty()) { info("Ketik PLU dulu."); return }
+        val v = cur.toString()
+        cur.setLength(0)
+        enqueue(listOf(v), false)
+        updInput()
+    }
+
+    // ---------- antrian anti-duplikat ----------
     fun startBatch(list: List<String>): Boolean {
-        var startWorker = false
-        synchronized(lock) {
-            for (p in list) if (!pending.contains(p)) pending.add(p)
-            if (!running) { running = true; startWorker = true }
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            ui.post { startBatch(list) }
+            return true
         }
-        if (startWorker) {
-            stopFlag = false
-            Thread { worker() }.start()
-        }
-        ui.post { updInput() }
+        enqueue(list, false)
         return true
     }
 
+    private fun enqueue(list: List<String>, resume: Boolean) {
+        var added = 0
+        var skipDone = 0
+        var skipQueue = 0
+        var start = false
+        var total = 0
+        synchronized(lock) {
+            val queued = HashSet<String>()
+            for (q in pending) queued.add(norm(q))
+            for (raw in list) {
+                val p = digits(raw)
+                if (p.isEmpty()) continue
+                val k = norm(p)
+                when {
+                    finished.contains(k) -> skipDone++
+                    queued.contains(k) -> skipQueue++
+                    else -> { pending.add(p); queued.add(k); added++ }
+                }
+            }
+            if (pending.isNotEmpty()) {
+                if (!running) {
+                    running = true
+                    stopFlag = false
+                    start = true
+                    batchTotal = pending.size
+                    batchDone = 0
+                } else {
+                    stopFlag = false
+                    batchTotal += added
+                }
+            }
+            total = pending.size
+        }
+        savePending()
+
+        val msg = if (total == 0) {
+            "Semua PLU sudah ada di rekap. Tidak ada yang perlu dicek."
+        } else {
+            val head = if (added == 0) "Melanjutkan sisa $total PLU" else "$added PLU masuk antrian"
+            val tail = ArrayList<String>()
+            if (skipDone > 0) tail.add("$skipDone sudah ada (dilewati)")
+            if (skipQueue > 0) tail.add("$skipQueue dobel")
+            if (tail.isEmpty()) head else head + " · " + tail.joinToString(" · ")
+        }
+        info(msg)
+        toast(msg)
+        if (start) Thread { worker() }.apply { isDaemon = true }.start()
+        updInput()
+        updProgress()
+    }
+
+    // ---------- pekerja ----------
+    private fun waitApp(): Boolean {
+        while (!stopFlag) {
+            if (targetRoot() != null) return true
+            info("Buka aplikasi Cek Produk... (menunggu)")
+            Thread.sleep(800)
+        }
+        return false
+    }
+
     private fun worker() {
-        var fails = 0
         var done = 0
+        var failed = 0
         var msg = ""
         var released = false
         try {
-            while (true) {
-                if (stopFlag) { pending.clear(); msg = "Dihentikan. $done selesai."; break }
-                var next: String? = null
+            loop@ while (true) {
+                var item: String? = null
+                var stop = false
                 synchronized(lock) {
-                    next = pending.poll()
-                    if (next == null) { running = false; released = true }
+                    if (stopFlag) {
+                        stop = true; running = false; released = true
+                    } else {
+                        item = pending.peek()
+                        if (item == null) { running = false; released = true }
+                    }
                 }
-                val item = next ?: break
-                var waited = 0
-                while (targetRoot() == null && !stopFlag && waited < 120000) {
-                    info("Buka aplikasi Cek Produk...")
-                    Thread.sleep(1000); waited += 1000
+                if (stop) {
+                    msg = if (pending.isEmpty()) "Dihentikan."
+                    else "⏸ Dijeda · sisa ${pending.size}. Tekan ▶ LANJUT."
+                    break
                 }
-                if (stopFlag) continue
-                info("${done + 1}: mencari $item (sisa ${pending.size})")
-                val row: Row = try {
-                    val r = doCek(item, false); fails = 0; r
-                } catch (e: Fatal) {
-                    throw e
-                } catch (e: Exception) {
-                    fails++
-                    if (fails >= 3) throw Fatal("3 PLU gagal berturut-turut. Tekan DUMP lalu kirim ke Claude.")
-                    Row(item, "-", "TIDAK DITEMUKAN / TIDAK TERBACA", "-")
+                val plu = item ?: break
+                val g = gen
+
+                if (!waitApp()) continue
+                info("▶ ${batchDone + 1}/$batchTotal  ·  $plu   (sisa ${maxOf(0, pending.size - 1)})")
+
+                var row: Row? = null
+                var tries = 0
+                var infra = 0
+                while (row == null) {
+                    if (stopFlag) break
+                    try {
+                        row = doCek(plu)
+                    } catch (e: Closed) {
+                        if (!waitApp()) break
+                    } catch (e: Fatal) {
+                        infra++
+                        if (infra >= 15) {
+                            msg = "⏸ Layar Cek Produk tidak dikenali. Buka halaman cek PLU, lalu tekan ▶ LANJUT."
+                            break@loop
+                        }
+                        info("Menunggu layar siap... (${e.message}) [$infra/15]")
+                        Thread.sleep(1500)
+                    } catch (e: Exception) {
+                        tries++
+                        if (tries >= 2) row = Row(plu, "-", NOT_FOUND, "-", plu)
+                        else Thread.sleep(600)
+                    }
+                }
+                val r = row ?: continue
+                if (g != gen) continue
+
+                val ok = !r.failed
+                synchronized(lock) {
+                    pending.remove(plu)
+                    batchDone++
+                    if (ok) markDone(plu, r.plu, r.barcode)
                 }
                 done++
-                ui.post { rows.add(row); save(); refresh(); updInput() }
+                if (!ok) failed++
+                savePending()
+                ui.post { addRow(r); refresh(); updInput(); updProgress() }
             }
-        } catch (e: Exception) {
-            pending.clear()
-            msg = "Berhenti: " + (e.message ?: "error")
+        } catch (e: Throwable) {
+            msg = "⏸ Terhenti (${e.message ?: "error"}). Tekan ▶ LANJUT."
         } finally {
             if (!released) synchronized(lock) { running = false }
         }
-        val m = if (msg.isEmpty()) "Selesai. $done PLU diproses. Tekan SALIN." else msg
-        ui.post { tvInfo.text = m; updInput() }
+        val m = if (msg.isNotEmpty()) msg
+        else "✓ Selesai · $done PLU diproses" + (if (failed > 0) " · $failed gagal" else "") + ". Tekan SALIN."
+        ui.post {
+            if (!running) tvInfo.text = m
+            updInput()
+            updProgress()
+        }
     }
 
-    private fun cekWithFallback(plu: String, useLov: Boolean): Row {
-        return doCek(plu, false)
+    // dipanggil di thread utama
+    private fun addRow(r: Row) {
+        val k = norm(r.id)
+        rows.removeAll { it.failed && (norm(it.id) == k || norm(it.plu) == k) }
+        val dupe = !r.failed && rows.any { !it.failed && norm(it.plu) == norm(r.plu) }
+        if (!dupe) rows.add(r)
+        save()
     }
 
+    // ---------- baca layar aplikasi ----------
     private fun idNode(ns: List<AccessibilityNodeInfo>, short: String): AccessibilityNodeInfo? =
         ns.firstOrNull { it.viewIdResourceName == "$PKG:id/$short" }
 
     private fun valOf(ns: List<AccessibilityNodeInfo>, short: String, label: String): String? =
         idNode(ns, short)?.let { txt(it) } ?: field(ns, label)
 
-    private fun doCek(plu: String, useLov: Boolean): Row {
+    private fun same(a: String?, b: String): Boolean {
+        if (a == null) return false
+        val d = digits(a)
+        return d.isNotEmpty() && norm(d) == norm(b)
+    }
+
+    private fun doCek(plu: String): Row {
         var ns = fresh()
         val closeBtn = idNode(ns, "imgaeclose")
         if (closeBtn != null) {
@@ -388,34 +821,44 @@ class CekService : AccessibilityService() {
         }
         val input = idNode(ns, "Ed_input")
             ?: ns.firstOrNull { it.isEditable || it.className?.toString()?.endsWith("EditText") == true }
-            ?: throw Fatal("Kolom input tidak ketemu. Tekan DUMP.")
+            ?: throw Fatal("kolom input tidak ketemu")
         val before = valOf(ns, "tv_plu", "PLU")
-        if (!setText(input, plu)) throw Fatal("Gagal mengisi PLU. Tekan DUMP.")
+        if (!setText(input, plu)) throw Fatal("gagal mengisi kolom PLU")
         Thread.sleep(300)
 
-        if (useLov) {
-            ns = fresh()
-            val lov = idNode(ns, "btn_lov") ?: findBtn(ns, "LOV") ?: throw Fatal("Tombol LOV tidak ketemu. Tekan DUMP.")
-            click(lov)
-            Thread.sleep(900)
-        }
         ns = fresh()
-        val cek = idNode(ns, "btn_cek") ?: findBtn(ns, "CEK") ?: throw Fatal("Tombol CEK tidak ketemu. Tekan DUMP.")
+        val cek = idNode(ns, "btn_cek") ?: findBtn(ns, "CEK") ?: throw Fatal("tombol CEK tidak ketemu")
         click(cek)
 
         val start = SystemClock.uptimeMillis()
         while (SystemClock.uptimeMillis() - start < 6000) {
-            Thread.sleep(500)
+            Thread.sleep(400)
             ns = fresh()
             val p = valOf(ns, "tv_plu", "PLU")
+            if (p.isNullOrBlank() || p == "0") continue
             val waited = SystemClock.uptimeMillis() - start
-            if (!p.isNullOrBlank() && p != "0" && (p != before || waited >= 2000)) {
+            val changed = p != before
+            val matches = same(p, plu) || same(valOf(ns, "tv_barcode", "Barcode"), plu)
+            if (changed || (waited >= 1200 && matches)) {
                 Thread.sleep(300)
                 ns = fresh()
-                val bar = valOf(ns, "tv_barcode", "Barcode") ?: ""
-                val nama = valOf(ns, "tv_descp", "Description") ?: ""
-                val oh = valOf(ns, "tv_OH", "On Hand") ?: ""
-                return Row(p, bar, nama, oh)
+                var bar = ""
+                var nama = ""
+                var oh = ""
+                var k = 0
+                while (k < 4) {
+                    bar = valOf(ns, "tv_barcode", "Barcode") ?: ""
+                    nama = valOf(ns, "tv_descp", "Description") ?: ""
+                    oh = valOf(ns, "tv_OH", "On Hand") ?: ""
+                    if (nama.isNotBlank()) break
+                    Thread.sleep(300)
+                    ns = fresh()
+                    k++
+                }
+                val pluFinal = valOf(ns, "tv_plu", "PLU") ?: p
+                return Row(
+                    clean(pluFinal), clean(bar).ifEmpty { "-" }, clean(nama), clean(oh).ifEmpty { "-" }, plu
+                )
             }
         }
         throw Exception("Hasil tidak terbaca")
@@ -423,11 +866,14 @@ class CekService : AccessibilityService() {
 
     private fun appRoots(): List<AccessibilityNodeInfo> {
         val out = ArrayList<AccessibilityNodeInfo>()
-        for (w in windows) {
-            if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
-            val r = w.root ?: continue
-            if (r.packageName?.toString() == packageName) continue
-            out.add(r)
+        try {
+            for (w in windows) {
+                if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                val r = w.root ?: continue
+                if (r.packageName?.toString() == packageName) continue
+                out.add(r)
+            }
+        } catch (e: Exception) {
         }
         return out
     }
@@ -436,7 +882,7 @@ class CekService : AccessibilityService() {
 
     private fun fresh(): List<AccessibilityNodeInfo> {
         val roots = appRoots()
-        if (roots.isEmpty()) throw Fatal("Aplikasi Cek Produk tidak terbuka.")
+        if (roots.isEmpty()) throw Closed()
         val out = ArrayList<AccessibilityNodeInfo>()
         for (r in roots) out.addAll(collect(r))
         return out
